@@ -57,6 +57,11 @@ sO_time = []
 
 for ii in range(0,len(entries)):
     # Load the selected fit file
+    # Clear the previous trial's cyclic detections. They are assigned
+    # inside conditionals, so a trial that skips a detection would keep
+    # the last trial's events and be processed against them silently.
+    splits = []
+
     fitfile = FitFile(fPath+entries[ii])
     print(entries[ii])
     if entries[ii].count('GPSonly'):

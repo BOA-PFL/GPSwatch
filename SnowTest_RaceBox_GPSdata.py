@@ -40,6 +40,11 @@ for ii in range(0,len(entries)):
     
     #ii = 1
     
+    # Clear the previous trial's cyclic detections. They are assigned
+    # inside conditionals, so a trial that skips a detection would keep
+    # the last trial's events and be processed against them silently.
+    peak_loc = []
+
     if 'utcomes' not in (entries[ii]):
         print(entries[ii])
         gpsfile = pd.read_csv(fPath + entries[ii])
