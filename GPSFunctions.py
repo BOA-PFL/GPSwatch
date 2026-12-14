@@ -1,0 +1,412 @@
+# -*- coding: utf-8 -*-
+"""
+Shared functions for GPS-based analyses. These functions are used across
+multiple GPS processing scripts.
+
+The processing decision functions below - loadProcessingDecisions,
+saveProcessingDecision and askDataCheck - are byte-identical copies of the
+ones in IMU_BOA/IMUFunctions.py and XSENSOR/XSENSORFunctions.py. The repos do
+not share a package, so each carries its own copy; if one of them changes,
+change all three together or they stop agreeing about what a decision file
+looks like.
+
+@author: Eric.Honert
+"""
+
+import os
+from datetime import datetime
+import pandas as pd
+import numpy as np
+import scipy.signal as sig
+
+
+def measureSampleRate(t):
+    """
+    Measure the sample rate from the time column instead of assuming it.
+
+    Every window in a GPS script - how far to search for the start of a run,
+    how long a descent lasts - is naturally written in seconds, but find_peaks
+    and array slicing want samples. Converting between them needs the rate,
+    and the rate is a property of the recording, not of the script. The
+    RaceBox files from the 2024 snowboard collection all run at 25 Hz, but
+    that is something this function reports rather than something a script
+    should take on faith: a unit configured differently, or a different
+    device entirely, changes every one of those windows silently.
+
+    Parameters
+    ----------
+    t : numpy array or pandas Series
+        Time column, in seconds
+
+    Returns
+    -------
+    freq : float
+        Sample rate in Hz, from the median sample interval. The median rather
+        than the mean, so a single dropped sample or a pause does not move it
+
+    """
+    t = np.asarray(t, dtype = float)
+    dt = np.median(np.diff(t))
+
+    if dt <= 0:
+        raise ValueError('The time column does not increase, so no sample '
+                         'rate can be measured from it')
+
+    freq = 1.0/dt
+
+    return(freq)
+
+
+def findRunTops(altitude, freq, minAltitude, minGapSec):
+    """
+    Find the top of each run from the altitude trace.
+
+    A day of laps is a sawtooth: carried up, ride down. The tops are the peaks
+    of that sawtooth, and everything of interest happens just after one.
+
+    The spacing between tops is given in SECONDS, not samples. The same run
+    separation means a different number of samples on a device that records at
+    another rate, and a separation in samples is the kind of thing that keeps
+    working and quietly stops meaning what it did.
+
+    Parameters
+    ----------
+    altitude : numpy array or pandas Series
+        Altitude trace, in the units the device reports (metres for RaceBox)
+    freq : float
+        Sample rate in Hz, from measureSampleRate
+    minAltitude : float
+        A peak must be above this to count, which rejects the valley
+    minGapSec : float
+        Minimum seconds between two tops
+
+    Returns
+    -------
+    topIdx : numpy array of int
+        Index of the top of each run, in order
+
+    """
+    gapSamples = int(minGapSec*freq)
+    [topIdx, topProps] = sig.find_peaks(altitude, height = minAltitude,
+                                        distance = gapSamples)
+
+    return(topIdx)
+
+
+def findRunStart(speed, topIdx, freq, speedThresh, searchSec, wideSec):
+    """
+    Find where the rider gets going after the top of a run.
+
+    There is a gap between reaching the top and starting down it - unloading,
+    strapping in, waiting for the group. The run starts when the speed first
+    passes a threshold, searched forward from the top.
+
+    The search widens once before giving up, which is what the original script
+    did: a long wait at the top is ordinary, and the narrow window is there so
+    that a top followed immediately by a lift ride does not match something
+    minutes away.
+
+    Parameters
+    ----------
+    speed : numpy array or pandas Series
+        Speed trace, in the units the threshold is given in (KPH for RaceBox)
+    topIdx : int
+        Index of the top of this run
+    freq : float
+        Sample rate in Hz, from measureSampleRate
+    speedThresh : float
+        Speed that counts as under way
+    searchSec : float
+        Seconds after the top to look in first
+    wideSec : float
+        Seconds to widen to when the narrow window finds nothing
+
+    Returns
+    -------
+    startIdx : int
+        Index where the speed first passes the threshold, or -1 when it never
+        does within wideSec. -1 rather than an exception: a top that is not
+        really a run is an ordinary thing to find in this data, and the caller
+        should say so and carry on rather than lose the whole file
+
+    """
+    speed = np.asarray(speed, dtype = float)
+
+    for windowSec in [searchSec, wideSec]:
+        windowEnd = topIdx + int(windowSec*freq)
+        if windowEnd > len(speed):
+            windowEnd = len(speed)
+
+        window = speed[topIdx:windowEnd]
+        overThresh = np.where(window > speedThresh)[0]
+
+        if len(overThresh) > 0:
+            startIdx = int(overThresh[0]) + topIdx
+            return(startIdx)
+
+    startIdx = -1
+
+    return(startIdx)
+
+
+def findDescentWindow(altitude, startIdx, freq, dropMetres, maxSec):
+    """
+    The samples covering a fixed amount of vertical descent from a run start.
+
+    Runs are compared over the same vertical drop rather than the same time or
+    the same distance, so that a rider who stops halfway is not averaged
+    against one who did not, and so a long run and a short one contribute
+    comparable pieces.
+
+    The window ends at the FIRST sample past the drop, not at the last sample
+    anywhere in the file that is still above it. Those differ whenever the
+    altitude rises again later in the recording - on the next lift ride, for
+    instance - and the second reading would then pull samples from the ride up
+    into a run's speed average.
+
+    Parameters
+    ----------
+    altitude : numpy array or pandas Series
+        Altitude trace
+    startIdx : int
+        Index the run starts at, from findRunStart
+    freq : float
+        Sample rate in Hz, from measureSampleRate
+    dropMetres : float
+        Vertical descent the window covers
+    maxSec : float
+        Longest the window may run, whether or not the drop is reached
+
+    Returns
+    -------
+    runIdx : numpy array of int
+        Sample indices of the window, empty when startIdx is past the end
+
+    """
+    altitude = np.asarray(altitude, dtype = float)
+
+    windowEnd = startIdx + int(maxSec*freq)
+    if windowEnd > len(altitude):
+        windowEnd = len(altitude)
+
+    if startIdx >= len(altitude):
+        return(np.array([], dtype = int))
+
+    segment = altitude[startIdx:windowEnd]
+    dropped = segment - altitude[startIdx]
+
+    # First sample that has given up the full drop. searchsorted needs an
+    # increasing array, and this one decreases, so the sign is flipped
+    belowDrop = np.where(dropped <= -dropMetres)[0]
+
+    if len(belowDrop) > 0:
+        stopAt = int(belowDrop[0])
+    else:
+        stopAt = len(segment)
+
+    runIdx = np.arange(startIdx, startIdx + stopAt)
+
+    return(runIdx)
+
+
+def loadProcessingDecisions(fPath, scriptName):
+    """
+    Load the data-quality decisions recorded by previous runs of this script.
+
+    Decisions live in 0_ProcessingDecisions_<scriptName>.csv beside the data.
+    The name carries the script because one data folder is often read by
+    several scripts, and they do not judge the same thing - a trial that is
+    unusable for one analysis can be perfectly good for another. A shared file
+    would let one script's rejection silently govern the rest.
+
+    The file is append-only: correcting a decision means adding a later row for
+    the same file rather than editing the original, so the record of what was
+    judged and when is preserved. The most recent row for a file is the one
+    that counts.
+
+    Reading these back is what stops a trial being judged a second time. A file
+    already marked good is processed without the dialog box appearing again.
+
+    Rejected files are left where they are. Nothing is moved out of the folder,
+    so a rejected trial can still be opened and looked at; it is this record,
+    not the folder, that decides what gets processed.
+
+    Parameters
+    ----------
+    fPath : str
+        Path to the folder holding the data and the decision file
+    scriptName : str
+        Short name of the calling script, set as a constant at the top of it
+
+    Returns
+    -------
+    decisions : dict
+        File name -> 'good' or 'bad'. Empty if nothing has been decided yet.
+
+    """
+    decisionFile = fPath + '0_ProcessingDecisions_' + scriptName + '.csv'
+    if os.path.exists(decisionFile) == False:
+        return {}
+
+    dat = pd.read_csv(decisionFile)
+
+    # The latest row for a file wins. Sort on the parsed timestamp, not on the
+    # raw text: opening this file in Excel to correct a decision rewrites every
+    # timestamp into the local format, and sorting those as text puts 9:52
+    # after 10:15 because the hour has no leading zero. A row whose timestamp
+    # will not parse at all is taken as the newest, since that is almost always
+    # someone having typed a correction in by hand.
+    stamps = pd.to_datetime(dat['Timestamp'], errors='coerce', format='mixed')
+    dat['SortStamp'] = stamps
+    dat_sorted = dat.sort_values('SortStamp', kind='stable', na_position='last')
+    latest = dat_sorted.drop_duplicates(subset='FileName', keep='last')
+
+    # Preallocate
+    decisions = {}
+    for ii in range(len(latest)):
+        fName = latest['FileName'].iloc[ii]
+        decisions[fName] = latest['Decision'].iloc[ii]
+
+    return decisions
+
+def saveProcessingDecision(fPath, scriptName, fName, decision, Subject='', Config='', reason=''):
+    """
+    Append one data-quality decision to this script's decision file.
+
+    Call this inside the processing loop, immediately after the decision is
+    made, so that a run which fails part way through still keeps every decision
+    taken up to that point.
+
+    Note: this appends on purpose, and is the one place in these scripts where
+    appending is correct. The file is a decision history that must never be
+    overwritten. Data outputs are a different matter - those are written fresh
+    each run, because appending to them produces duplicate rows.
+
+    Parameters
+    ----------
+    fPath : str
+        Path to the folder holding the data
+    scriptName : str
+        Short name of the calling script, matching loadProcessingDecisions
+    fName : str
+        Name of the file the decision applies to. For IMU trials this is the
+        low-g file, since that is what the processing loops index through.
+    decision : str
+        'good' or 'bad'
+    Subject : str
+        Subject name, for reading the file by eye
+    Config : str
+        Configuration, for reading the file by eye
+    reason : str
+        Free text. Worth filling in when a trial is rejected.
+
+    Returns
+    -------
+    None
+
+    """
+    decisionFile = fPath + '0_ProcessingDecisions_' + scriptName + '.csv'
+    stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+    row = pd.DataFrame({'Timestamp':[stamp], 'FileName':[fName],
+                        'Subject':[Subject], 'Config':[Config],
+                        'Decision':[decision], 'Reason':[reason]})
+
+    # Only write the header when the file is being created
+    writeHeader = os.path.exists(decisionFile) == False
+    row.to_csv(decisionFile, mode='a', header=writeHeader, index=False)
+
+def askDataCheck(question='Is data clean?', title='Data check'):
+    """
+    Ask whether a trial's data is clean, telling a real answer apart from an
+    interrupted one.
+
+    messagebox.askyesno cannot do this. It returns False both when the
+    reviewer presses No and when the dialog is destroyed without being
+    answered - restarting the kernel part way through a data check, for
+    instance - so an interruption was recorded as a rejection and the trial
+    stayed excluded on every later run. askyesnocancel is no help: it returns
+    False on destroy as well, not None (measured 2026-12-09).
+
+    So the dialog is built here rather than taken from messagebox. The result
+    is set only inside a button callback, which means anything else that ends
+    the dialog - the window's X, a kernel restart, the process dying - leaves
+    it unset, and the caller is told that nothing was decided.
+
+    Parameters
+    ----------
+    question : str
+        The question to put to the reviewer.
+        Ex: 'Is data clean?'
+    title : str
+        Title for the dialog window.
+        Ex: 'Data check'
+
+    Returns
+    -------
+    answer : bool or None
+        True if the reviewer accepted the trial, False if they rejected it,
+        None if the question was never answered. NEVER record a decision when
+        it is None. Tests of the form `answer == True` and `answer == False`
+        are both False for None, so an unanswered trial falls through to the
+        next run untouched.
+
+    """
+    # Imported here rather than at the top of the module: these function
+    # files are imported by scripts that may run without a display, and a
+    # missing tk should not stop them loading.
+    import tkinter as tk
+
+    # The answer lives in a container rather than a plain name so the button
+    # callbacks can set it. Its ABSENCE is the signal that nothing was
+    # decided, which is why nothing pre-seeds it with a default
+    holder = {}
+
+    root = tk.Tk()
+    root.title(title)
+    root.resizable(False, False)
+    root.attributes('-topmost', True)
+
+    def pressedYes():
+        """Yes: the reviewer accepts the trial."""
+        holder['answer'] = True
+        root.quit()
+
+    def pressedNo():
+        """No: the reviewer rejects the trial."""
+        holder['answer'] = False
+        root.quit()
+
+    # Closing the window is deliberately NOT an answer. This handler leaves
+    # holder alone, so the caller gets None and records nothing
+    root.protocol('WM_DELETE_WINDOW', root.quit)
+
+    prompt = tk.Label(root, text=question, padx=30, pady=20)
+    prompt.pack()
+
+    buttonRow = tk.Frame(root)
+    buttonRow.pack(pady=(0, 15))
+
+    yesButton = tk.Button(buttonRow, text='Yes', width=10, command=pressedYes)
+    yesButton.pack(side='left', padx=10)
+
+    noButton = tk.Button(buttonRow, text='No', width=10, command=pressedNo)
+    noButton.pack(side='left', padx=10)
+
+    root.lift()
+    root.mainloop()
+
+    # mainloop has returned, either from a button or because the window went
+    # away. quit only leaves the loop, so the window is destroyed here. It may
+    # already be gone, which is not an error worth stopping the run for
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+    answer = holder.get('answer', None)
+
+    if answer is None:
+        print('Data check was not answered - no decision recorded')
+
+    return answer
