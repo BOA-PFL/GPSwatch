@@ -34,7 +34,7 @@ import matplotlib.pyplot as plt
 import os
 
 from GPSFunctions import (readFitFile, findWatchPauses, lapToIndices,
-                          findMovingStart, askDataCheck,
+                          findMovingStart, plotTrailSegments, askDataCheck,
                           loadProcessingDecisions, saveProcessingDecision)
 
 #______________________________________________________________________________
@@ -60,6 +60,10 @@ entries = [fName for fName in os.listdir(fPath) if fName.endswith(fileExt)]
 
 # The qual sheet carries the configuration each lap was run in
 configs_df = pd.read_excel(oPath + 'Qual_EH_Trail_HeelLockTrail_Perf_May23.xlsx')
+
+# Renamed from CombinedGPS.csv to carry the 0_ prefix every other PFL script
+# output uses. Anything that read the old name needs pointing at this one
+outfileName = '0_CombinedGPS.csv'
 
 save_on = 0             # 0 = no save, 1 = write the outcomes file
 
@@ -188,8 +192,8 @@ for ii in range(0,len(entries)):
             [moving] = np.where(subdf.cadence > 0)
             idx_end_s3 = moving[-1]
 
-        lapResults.append([jj, subdf, seg_lat, idx_start_trial, idx_end_s1,
-                           idx_end_s2, idx_end_s3])
+        lapResults.append([subdf, idx_start_trial, idx_end_s1, idx_end_s2,
+                           idx_end_s3])
 
     #__________________________________________________________________________
     # Visual data quality check
@@ -202,36 +206,9 @@ for ii in range(0,len(entries)):
     if priorDecision == 'good' and data_check == 1:
         print('   Previously accepted, not asking again: ' + trialStem)
     elif data_check >= 1:
-        plt.figure(104, figsize = (14, 4))
-        plt.clf()
-
-        for jj in range(len(lapResults)):
-            [lapNo, subdf, seg_lat, idx_start_trial, idx_end_s1, idx_end_s2,
-             idx_end_s3] = lapResults[jj]
-
-            plt.subplot(1, len(lapResults), jj+1)
-
-            # Both traces, because the gaps in seg_lat are the longitude mask
-            # rather than missing data, and a reviewer should be able to tell
-            # those two apart at a glance
-            plt.plot(subdf.position_lat, color = '0.85',
-                     label = 'all of the lap')
-            plt.plot(seg_lat, color = '0.4', label = 'used for boundaries')
-            plt.axvline(idx_start_trial, color = 'g', label = 'start')
-            plt.axvline(idx_end_s1, color = 'b', label = 'end S1 (uphill)')
-            plt.axvline(idx_end_s2, color = 'm', label = 'end S2 (flat)')
-            plt.axvline(idx_end_s3, color = 'r', label = 'end S3 (downhill)')
-            plt.xlabel('Sample')
-
-            if jj == 0:
-                plt.ylabel('Latitude')
-                plt.legend(fontsize = 6)
-
-            plt.title('Lap ' + str(lapNo+1) + ': ' +
-                      str(subconfig.Config[lapNo]))
-
-        plt.suptitle(trialStem)
-        plt.tight_layout()
+        lapLabels = list(subconfig.Config)
+        plotTrailSegments(lapResults, lapLabels, figNum = 104,
+                          figTitle = trialStem)
 
         # Drawn before the dialog opens, so the window is not blank behind
         # the question
@@ -264,7 +241,7 @@ for ii in range(0,len(entries)):
     #__________________________________________________________________________
     # Compute the metrics for every lap of this file
     for jj in range(len(lapResults)):
-        [lapNo, subdf, seg_lat, idx_start_trial, idx_end_s1, idx_end_s2,
+        [subdf, idx_start_trial, idx_end_s1, idx_end_s2,
          idx_end_s3] = lapResults[jj]
 
         lapStart = subdf.timestamp[idx_start_trial]
@@ -322,8 +299,8 @@ for ii in range(0,len(entries)):
         #______________________________________________________________________
         # Append Subject + Configuration + Sesh
         Subject.append(sub)
-        Config.append(subconfig.Config[lapNo])
-        Sesh.append(lapNo+1)
+        Config.append(subconfig.Config[jj])
+        Sesh.append(jj+1)
 
 #______________________________________________________________________________
 # Save
@@ -341,4 +318,4 @@ if save_on == 1 and data_check < 2:
     # Note: written fresh each run, never appended. index=False as well - the
     # previous version wrote the dataframe index as a nameless first column,
     # which is the leading comma in the CombinedGPS.csv already on the share
-    outcomes.to_csv(fPath + 'CombinedGPS.csv', header=True, index = False)
+    outcomes.to_csv(fPath + outfileName, header=True, index = False)

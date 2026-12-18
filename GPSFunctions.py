@@ -18,6 +18,7 @@ from datetime import datetime
 import pandas as pd
 import numpy as np
 import scipy.signal as sig
+import matplotlib.pyplot as plt
 from fitparse import FitFile
 
 
@@ -343,6 +344,142 @@ def findMovingStart(cadence):
         startIdx = 0
 
     return(startIdx)
+
+
+def semicirclesToDegrees(semicircles):
+    """
+    Convert a watch's position values from semicircles to degrees.
+
+    Garmin fit files record latitude and longitude as semicircles, a signed
+    32 bit integer covering the full circle, so a raw value looks like
+    473300000 rather than 39.93. Degrees are what anyone reading a plot or
+    checking a point against a map expects.
+
+    Parameters
+    ----------
+    semicircles : numpy array or pandas Series
+        Position values as the fit file records them
+
+    Returns
+    -------
+    degrees : same type as the input
+        The same positions in degrees
+
+    """
+    degrees = semicircles*(180.0/(2**31))
+
+    return(degrees)
+
+
+def plotTrailSegments(lapResults, lapLabels, figNum = 104, figTitle = ''):
+    """
+    Draw every lap of a trail file so its segmentation can be judged at once.
+
+    Two rows by however many laps there are. The top row is altitude against
+    time, which shows whether the climb and descent landed where the segment
+    boundaries say they did. The bottom row is the path itself, longitude
+    against latitude, with the three segments picked out in the same colours,
+    which shows whether the boundaries sit at the right PLACE on the trail -
+    something the altitude trace alone cannot tell you.
+
+    The number of columns follows the number of laps rather than being fixed
+    at three, because other studies on this trail run four.
+
+    Parameters
+    ----------
+    lapResults : list
+        One entry per lap, each [subdf, idx_start_trial, idx_end_s1,
+        idx_end_s2, idx_end_s3]
+    lapLabels : list of string
+        A label per lap for its column title, usually the configuration
+    figNum : int, optional
+        Figure number to draw into. The default is 104
+    figTitle : string, optional
+        Title across the whole figure, usually the file name
+
+    Returns
+    -------
+    None
+
+    """
+    nLaps = len(lapResults)
+
+    # Altitude lives under its own name in every file. enhanced_altitude
+    # exists too, but it comes back as a TUPLE rather than a number in the
+    # three GPSonly files of the May 2023 collection, so it is not used
+    segColours = ['tab:blue', 'tab:purple', 'tab:red']
+    segNames = ['S1 uphill', 'S2 flat', 'S3 downhill']
+
+    plt.figure(figNum, figsize = (4.5*nLaps, 7))
+    plt.clf()
+
+    for jj in range(nLaps):
+        [subdf, idx_start_trial, idx_end_s1, idx_end_s2,
+         idx_end_s3] = lapResults[jj]
+
+        lapTime = subdf.timestamp - subdf.timestamp[0]
+        lapTime = lapTime.dt.total_seconds()
+
+        bounds = [idx_start_trial, idx_end_s1, idx_end_s2, idx_end_s3]
+
+        #______________________________________________________________________
+        # Top row: altitude against time
+        plt.subplot(2, nLaps, jj+1)
+        plt.plot(lapTime, subdf.altitude, color = '0.85')
+
+        for kk in range(3):
+            segIdx = range(bounds[kk], bounds[kk+1]+1)
+            plt.plot(lapTime[segIdx], subdf.altitude[segIdx],
+                     color = segColours[kk], linewidth = 2,
+                     label = segNames[kk])
+
+        plt.axvline(lapTime[idx_start_trial], color = 'g', linestyle = '--',
+                    label = 'start')
+        plt.xlabel('Time [sec]')
+        plt.title('Lap ' + str(jj+1) + ': ' + str(lapLabels[jj]))
+
+        if jj == 0:
+            plt.ylabel('Altitude [m]')
+            plt.legend(fontsize = 7)
+
+        #______________________________________________________________________
+        # Bottom row: the path on the ground, latitude across and longitude
+        # up. In degrees rather than the semicircles the watch records, so a
+        # point can be read off and checked against a map
+        plt.subplot(2, nLaps, nLaps+jj+1)
+        posLat = semicirclesToDegrees(subdf.position_lat)
+        posLong = semicirclesToDegrees(subdf.position_long)
+
+        plt.plot(posLat, posLong, color = '0.85')
+
+        for kk in range(3):
+            segIdx = range(bounds[kk], bounds[kk+1]+1)
+            plt.plot(posLat[segIdx], posLong[segIdx],
+                     color = segColours[kk], linewidth = 2)
+
+        plt.plot(posLat[idx_start_trial], posLong[idx_start_trial],
+                 'g^', markersize = 8, label = 'start (S1 begins)')
+        plt.plot(posLat[idx_end_s3], posLong[idx_end_s3],
+                 'ks', markersize = 6, label = 'finish (S3 ends)')
+        plt.xlabel('Latitude [deg]')
+
+        # Latitude descending left to right, so the trail is drawn the way it
+        # is read on the hill rather than the way the numbers happen to sort
+        plt.gca().invert_xaxis()
+
+        # Equal aspect, so the trail is the shape it really is rather than a
+        # shape the window happened to give it
+        plt.gca().set_aspect('equal', adjustable = 'datalim')
+        plt.ticklabel_format(useOffset = False, style = 'plain')
+        plt.xticks(rotation = 30, fontsize = 7)
+        plt.yticks(fontsize = 7)
+
+        if jj == 0:
+            plt.ylabel('Longitude [deg]')
+            plt.legend(fontsize = 7)
+
+    plt.suptitle(figTitle)
+    plt.tight_layout()
 
 
 def loadProcessingDecisions(fPath, scriptName):
