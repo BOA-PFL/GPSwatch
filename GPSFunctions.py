@@ -18,6 +18,7 @@ from datetime import datetime
 import pandas as pd
 import numpy as np
 import scipy.signal as sig
+from fitparse import FitFile
 
 
 def measureSampleRate(t):
@@ -207,6 +208,141 @@ def findDescentWindow(altitude, startIdx, freq, dropMetres, maxSec):
     runIdx = np.arange(startIdx, startIdx + stopAt)
 
     return(runIdx)
+
+
+def readFitFile(filePath):
+    """
+    Read a .fit file into a dataframe, one row per record message.
+
+    Parameters
+    ----------
+    filePath : string
+        Full path to the .fit file
+
+    Returns
+    -------
+    df : pandas dataframe
+        One row per record, one column per field the watch wrote. Which
+        columns exist depends on what the watch was paired with: a unit
+        recording GPS only has no heart_rate or power
+
+    """
+    fitfile = FitFile(filePath)
+
+    workout = []
+    for record in fitfile.get_messages('record'):
+        r = {}
+        for record_data in record:
+            r[record_data.name] = record_data.value
+        workout.append(r)
+
+    df = pd.DataFrame(workout)
+
+    return(df)
+
+
+def findWatchPauses(timestamps, minPauseSec):
+    """
+    Find where the watch was paused and restarted, which separates the laps.
+
+    The runner does several laps of the same trail and the watch is paused
+    between them. That pause is a gap in the timestamps far longer than the
+    recording interval, so the laps can be recovered without the watch having
+    written lap markers.
+
+    Parameters
+    ----------
+    timestamps : pandas Series of datetime
+        The timestamp column of the record dataframe
+    minPauseSec : float
+        A gap longer than this is taken to be a pause between laps
+
+    Returns
+    -------
+    splits : numpy array of int
+        Index of the last sample before each pause. There is one fewer of
+        these than there are laps
+
+    """
+    watch_time = np.array([datetime.timestamp(ts) for ts in timestamps])
+    watch_time = watch_time - watch_time[0]
+
+    gaps = np.diff(watch_time)
+    [splits] = np.where(gaps > minPauseSec)
+
+    return(splits)
+
+
+def lapToIndices(df, splits, lapNo):
+    """
+    The slice of the record dataframe belonging to one lap.
+
+    Parameters
+    ----------
+    df : pandas dataframe
+        The whole file, from readFitFile
+    splits : numpy array of int
+        Pause locations, from findWatchPauses
+    lapNo : int
+        Which lap, counted from 0
+
+    Returns
+    -------
+    subdf : pandas dataframe
+        That lap only, with the index reset so it starts at 0. Reset on
+        purpose, so that anything derived from it is in the lap's own frame -
+        an index taken from the whole file means something different here
+
+    """
+    if lapNo == 0:
+        subdf = df.iloc[0:splits[lapNo]+1, :]
+    elif lapNo == len(splits):
+        subdf = df.iloc[splits[lapNo-1]+2:, :]
+    else:
+        subdf = df.iloc[splits[lapNo-1]+2:splits[lapNo]+1, :]
+
+    subdf = subdf.reset_index(drop = True)
+
+    return(subdf)
+
+
+def findMovingStart(cadence):
+    """
+    The last sample before the runner starts moving, in the frame given.
+
+    Watches are started before the runner is, so the first samples of a lap
+    are a person standing still. This finds the sample before cadence first
+    appears, which is where timing should start from.
+
+    The result is clamped at zero. On a lap the watch began recording after
+    the runner was already moving, cadence is non-zero at the first sample and
+    the sample before it does not exist; that happens on 9 of the 30 laps in
+    the May 2023 trail collection, and an unclamped -1 would index the END of
+    the lap rather than the start of it.
+
+    Parameters
+    ----------
+    cadence : pandas Series
+        The cadence column, of the SAME frame the result will index into -
+        a lap's cadence for a lap index, the whole file's for a file index
+
+    Returns
+    -------
+    startIdx : int
+        Index to start timing from, never below zero
+
+    """
+    [moving] = np.where(cadence > 0)
+
+    if len(moving) == 0:
+        return(0)
+
+    startIdx = int(moving[0]) - 1
+
+    if startIdx < 0:
+        startIdx = 0
+
+    return(startIdx)
 
 
 def loadProcessingDecisions(fPath, scriptName):
