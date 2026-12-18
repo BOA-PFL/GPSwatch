@@ -35,6 +35,11 @@ TrialNo = []
 # Extract the fitfile information into dataframe (df)
 for ii in range(0,len(entries)):
     print(entries[ii])
+    # Clear the previous trial's cyclic detections. They are assigned
+    # inside conditionals, so a trial that skips a detection would keep
+    # the last trial's events and be processed against them silently.
+    peak_loc = []
+
     fitfile = FitFile(fPath + entries[ii])
     
     tmpSub = entries[ii].split(sep = "_")[0]
