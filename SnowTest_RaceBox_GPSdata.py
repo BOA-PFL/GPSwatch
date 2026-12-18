@@ -35,7 +35,7 @@ from GPSFunctions import (measureSampleRate, findRunTops, findRunStart,
 
 # A peak must be above this to be the top of a run, which rejects the valley.
 # Metres, as RaceBox reports altitude
-minAltitude = 3000
+minAltitude = 3100
 
 # Two tops closer together than this are the same top [sec]
 minGapSec = 200
@@ -91,13 +91,30 @@ for ii in range(0,len(entries)):
 
     nameParts = fName.replace('.csv', '').split(sep = "_")
 
-    if len(nameParts) != 4 or nameParts[2].isdigit() == False:
+    if (len(nameParts) != 4 or nameParts[2].isdigit() == False
+            or nameParts[3].isdigit() == False):
         print('   not a RaceBox data file, skipping: ' + fName)
         continue
 
     tmpSub = nameParts[0]
     tmpConf = nameParts[1]
     firstRun = int(nameParts[2])
+    lastRun = int(nameParts[3])
+
+    # The name says which runs the file holds, so it says how many to expect.
+    # Detection finding a different number is the single most useful thing to
+    # put in front of the reviewer, and it costs nothing to work out
+    expectedRuns = lastRun - firstRun + 1
+
+    # One decision per FILE. A file is a subject riding one configuration, and
+    # that is the unit the reviewer is actually judging - asking separately
+    # about each of its runs means answering the same question three times
+    trialStem = fName.replace('.csv', '')
+
+    priorDecision = decisions.get(trialStem, '')
+    if priorDecision == 'bad' and data_check != 2:
+        print('   Previously excluded, skipping: ' + trialStem)
+        continue
 
     gpsfile = pd.read_csv(fPath + fName)
 
@@ -111,17 +128,12 @@ for ii in range(0,len(entries)):
     print('   ' + str(len(peak_loc)) + ' runs found at ' +
           str(round(freq,1)) + ' Hz')
 
+    # Every run in the file is detected first, so the check below can show
+    # them all at once and be answered once
+    runDetections = []
+
     for count, jj in enumerate(peak_loc):
         runNo = firstRun + count
-
-        # The decision is recorded per RUN, not per file: one file holds
-        # several runs and they are accepted or rejected one at a time
-        trialStem = fName.replace('.csv', '') + '_run' + str(runNo)
-
-        priorDecision = decisions.get(trialStem, '')
-        if priorDecision == 'bad' and data_check != 2:
-            print('   Previously excluded, skipping: ' + trialStem)
-            continue
 
         # Find where the rider gets going after the top
         start_ski = findRunStart(gpsfile.KPH, jj, freq, speedThresh,
@@ -131,8 +143,8 @@ for ii in range(0,len(entries)):
         # looked like a summit, not a run. It is named and skipped rather than
         # raised on: finding one is ordinary in this data
         if start_ski == -1:
-            print('   ' + trialStem + ': never reached ' + str(speedThresh) +
-                  ' kph, not a run, skipping')
+            print('   run ' + str(runNo) + ': never reached ' +
+                  str(speedThresh) + ' kph, not a run, skipping')
             continue
 
         # The samples covering the measured descent
@@ -140,69 +152,105 @@ for ii in range(0,len(entries)):
                                     dropMetres, maxRunSec)
 
         if len(ski_idx) == 0:
-            print('   ' + trialStem + ': no descent after the start, skipping')
+            print('   run ' + str(runNo) + ': no descent after the start, '
+                  'skipping')
             continue
 
-        #______________________________________________________________________
-        # Visual data quality check
-        #
-        # Placed before the metrics are computed, so a run rejected here does
-        # not first pay for itself
-        answer = True # Defaulting to true: in case data_check is 0
+        runDetections.append([runNo, start_ski, ski_idx])
 
-        if priorDecision == 'good' and data_check == 1:
-            print('   Previously accepted, not asking again: ' + trialStem)
-        elif data_check >= 1:
-            plt.figure(103)
-            plt.clf()
-            plt.plot(gpsfile.Time, gpsfile.Altitude, color = '0.7',
-                     label = 'altitude')
-            plt.plot(gpsfile.Time[peak_loc], gpsfile.Altitude[peak_loc], 'kv',
-                     label = 'run tops')
-            plt.plot(gpsfile.Time[start_ski], gpsfile.Altitude[start_ski], 'rx',
-                     markersize = 10, label = 'this run starts')
+    if len(runDetections) == 0:
+        print('   no runs detected in this file, skipping')
+        continue
+
+    # Named, not acted on. A mismatch does not say which of the two is wrong -
+    # the rider may have taken a warm-up lap, or a top may have been missed -
+    # so it is put to the reviewer rather than resolved by the script
+    countNote = str(len(runDetections)) + ' runs from ' + str(len(peak_loc)) + ' tops'
+
+    if len(runDetections) != expectedRuns:
+        countNote = countNote + ', NAME SAYS ' + str(expectedRuns)
+        print('   CHECK: ' + str(len(runDetections)) + ' runs detected but '
+              'the name says ' + str(expectedRuns) +
+              ' - the run numbers below may not be the runs that were ridden')
+
+    #__________________________________________________________________________
+    # Visual data quality check
+    #
+    # Asked once for the whole file, showing every run it found, and placed
+    # before the metrics are computed so a file rejected here does not first
+    # pay for itself
+    answer = True # Defaulting to true: in case data_check is 0
+
+    if priorDecision == 'good' and data_check == 1:
+        print('   Previously accepted, not asking again: ' + trialStem)
+    elif data_check >= 1:
+        plt.figure(103)
+        plt.clf()
+        plt.plot(gpsfile.Time, gpsfile.Altitude, color = '0.7',
+                 label = 'altitude')
+        plt.plot(gpsfile.Time[peak_loc], gpsfile.Altitude[peak_loc], 'kv',
+                 label = 'run tops')
+
+        for jj in range(len(runDetections)):
+            [runNo, start_ski, ski_idx] = runDetections[jj]
+
+            # Only the first of each gets a legend entry, so the legend does
+            # not grow a line per run
+            startLabel = '_nolegend_'
+            descentLabel = '_nolegend_'
+            if jj == 0:
+                startLabel = 'run starts'
+                descentLabel = 'measured descent'
+
+            plt.plot(gpsfile.Time[start_ski], gpsfile.Altitude[start_ski],
+                     'rx', markersize = 10, label = startLabel)
             plt.plot(gpsfile.Time[ski_idx], gpsfile.Altitude[ski_idx], 'b',
-                     linewidth = 2, label = 'measured descent')
-            plt.legend(fontsize = 8)
-            plt.ylabel('Altitude [m]')
-            plt.xlabel('Time [sec]')
-            plt.title(trialStem + ': run ' + str(count+1) + ' of ' +
-                      str(len(peak_loc)))
-            plt.tight_layout()
+                     linewidth = 2, label = descentLabel)
+            plt.text(gpsfile.Time[start_ski], gpsfile.Altitude[start_ski],
+                     ' ' + str(runNo), fontsize = 9)
 
-            # Drawn before the dialog opens, so the window is not blank behind
-            # the question
-            plt.show(block = False)
-            plt.pause(0.1)
+        plt.legend(fontsize = 8)
+        plt.ylabel('Altitude [m]')
+        plt.xlabel('Time [sec]')
+        plt.title(trialStem + ': ' + countNote)
+        plt.tight_layout()
 
-            answer = askDataCheck()
+        # Drawn before the dialog opens, so the window is not blank behind
+        # the question
+        plt.show(block = False)
+        plt.pause(0.1)
 
-            if answer == True:
-                saveFolder = fPath + 'AltitudePlots'
-                if os.path.exists(saveFolder) == False:
-                    os.mkdir(saveFolder)
-                plt.savefig(saveFolder + '/' + trialStem + '.png')
+        answer = askDataCheck()
 
-            # Record the decision straight away, inside the loop, so a run
-            # that fails later keeps every decision made so far
-            if answer is not None and (priorDecision == '' or data_check == 2):
-                if answer == False:
-                    saveProcessingDecision(fPath, scriptName, trialStem, 'bad',
-                                           Subject=tmpSub, Config=tmpConf,
-                                           reason='rejected at the run detection check')
-                else:
-                    saveProcessingDecision(fPath, scriptName, trialStem, 'good',
-                                           Subject=tmpSub, Config=tmpConf)
+        if answer == True:
+            saveFolder = fPath + 'AltitudePlots'
+            if os.path.exists(saveFolder) == False:
+                os.mkdir(saveFolder)
+            plt.savefig(saveFolder + '/' + trialStem + '.png')
 
-        # askDataCheck returns None when the dialog was closed rather than
-        # answered. Nothing is recorded then, and the run is left for the next
-        # pass rather than being written off on a kernel restart
-        if answer == False:
-            print('   Rejected at the data check: ' + trialStem)
-            continue
-        if answer is None:
-            print('   Check was interrupted, nothing recorded: ' + trialStem)
-            continue
+        # Record the decision straight away, inside the loop, so a file that
+        # fails later keeps every decision made so far
+        if answer is not None and (priorDecision == '' or data_check == 2):
+            if answer == False:
+                saveProcessingDecision(fPath, scriptName, trialStem, 'bad',
+                                       Subject=tmpSub, Config=tmpConf,
+                                       reason='rejected at the run detection check')
+            else:
+                saveProcessingDecision(fPath, scriptName, trialStem, 'good',
+                                       Subject=tmpSub, Config=tmpConf)
+
+    # askDataCheck returns None when the dialog was closed rather than
+    # answered. Nothing is recorded then, and the file is left for the next
+    # pass rather than being written off on a kernel restart
+    if answer == False:
+        print('   Rejected at the data check: ' + trialStem)
+        continue
+    if answer is None:
+        print('   Check was interrupted, nothing recorded: ' + trialStem)
+        continue
+
+    for jj in range(len(runDetections)):
+        [runNo, start_ski, ski_idx] = runDetections[jj]
 
         TopSpeed.append(max(gpsfile.KPH[ski_idx]))
         AvgSpeed.append(np.mean(gpsfile.KPH[ski_idx]))
